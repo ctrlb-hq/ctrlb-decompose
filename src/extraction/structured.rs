@@ -20,7 +20,7 @@ pub struct StructuredParser {
     config: Config,
     text_fields: HashMap<String, ClpDrainPipeline>,
     shared_text: ClpDrainPipeline,
-    child_names: HashMap<String, (HashSet<String>, usize)>,
+    child_names: HashMap<String, (HashSet<String>, usize, bool)>,
 }
 
 impl StructuredParser {
@@ -161,18 +161,13 @@ impl StructuredParser {
     }
 
     fn is_map(&mut self, key: &str, object: &Map<String, Value>) -> bool {
-        let changing = |names: &HashSet<String>, widest: usize| {
-            names.len() > MAP_KEY_LIMIT && names.len() > 2 * widest
-        };
-        let (names, widest) = self.child_names.entry(key.to_string()).or_default();
-        *widest = (*widest).max(object.len());
-        for name in object.keys() {
-            if changing(names, *widest) {
-                break;
-            }
-            names.insert(name.clone());
+        let (names, widest, is_map) = self.child_names.entry(key.to_string()).or_default();
+        if !*is_map {
+            *widest = (*widest).max(object.len());
+            names.extend(object.keys().cloned());
+            *is_map = names.len() > MAP_KEY_LIMIT && names.len() > 2 * *widest;
         }
-        changing(names, *widest)
+        *is_map
     }
 }
 
@@ -230,11 +225,18 @@ mod tests {
         let mut parser = StructuredParser::new(Config::default());
         let line = |i: usize| format!(r#"{{"req":{{"uri":"/x"}},"cookies":{{"c{i}":"v"}}}}"#);
         for i in 0..=MAP_KEY_LIMIT {
-            parse(&mut parser, &line(i));
+            let parsed = parse(&mut parser, &line(i)).unwrap();
+            if i < 3 {
+                assert!(parsed.display_template.starts_with("cookies.c"));
+            }
         }
         let learned = parse(&mut parser, &line(99)).unwrap();
         assert_eq!(learned.display_template, "cookies=<*> req.uri=<*>");
         assert_eq!(learned.variables[0].raw, r#"{"c99":"v"}"#);
+        let cookies: Map<String, Value> = (0..11).map(|i| (format!("c{i}"), "v".into())).collect();
+        let wide = serde_json::json!({ "req": { "uri": "/x" }, "cookies": cookies }).to_string();
+        let still = parse(&mut parser, &wide).unwrap();
+        assert_eq!(still.display_template, "cookies=<*> req.uri=<*>");
     }
 
     #[test]

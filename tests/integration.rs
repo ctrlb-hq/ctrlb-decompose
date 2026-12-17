@@ -586,3 +586,30 @@ fn test_json_text_templates_widen_in_place() {
     assert_eq!(values(&variables[0]), ["later", "user=shivam_12"]);
     assert_eq!(values(&variables[1]), ["cart"]);
 }
+
+#[test]
+fn test_json_level_values_set_severity() {
+    let output = analyze_json(concat!(
+        r#"{"log.level":"error","msg":"payment declined now"}"#,
+        "\n",
+        r#"{"log.level":"error","msg":"payment declined now"}"#,
+        "\n",
+        r#"{"log.level":"info","msg":"payment declined now"}"#,
+        "\n",
+        r#"{"severityText":"ERROR","body":"cache warmed up"}"#,
+        "\n",
+    ));
+    let mut severities: Vec<_> = output["patterns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["count"].as_u64().unwrap(),
+                p["severity"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    severities.sort();
+    assert_eq!(severities, [(1, "error"), (1, "info"), (2, "error")]);
+}
