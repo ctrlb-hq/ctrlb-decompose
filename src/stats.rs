@@ -454,6 +454,12 @@ impl PatternStore {
         }
     }
 
+    pub fn set_level(&mut self, pattern_id: PatternID, level: Option<crate::scoring::LogLevel>) {
+        if let Some(stats) = self.patterns.get_mut(&pattern_id) {
+            stats.detected_level = stats.detected_level.or(level);
+        }
+    }
+
     pub fn accumulate(
         &mut self,
         pattern_id: PatternID,

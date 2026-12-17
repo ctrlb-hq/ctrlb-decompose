@@ -5,10 +5,11 @@ use std::hash::{Hash, Hasher};
 
 use crate::extraction::drain3::{Config, TypedVariable, classify_variable};
 use crate::extraction::pipeline::{ClpDrainPipeline, PipelineParsedLog};
-use crate::scoring::LogLevel;
+use crate::scoring::{LogLevel, parse_log_level};
 use crate::types::PatternID;
 
 const MAP_KEY_LIMIT: usize = 20;
+const TEXT_FIELD_LIMIT: usize = 64;
 
 enum Field {
     Value(String),
@@ -16,14 +17,18 @@ enum Field {
 }
 
 pub struct StructuredParser {
-    text: ClpDrainPipeline,
-    child_names: HashMap<String, HashSet<String>>,
+    config: Config,
+    text_fields: HashMap<String, ClpDrainPipeline>,
+    shared_text: ClpDrainPipeline,
+    child_names: HashMap<String, (HashSet<String>, usize)>,
 }
 
 impl StructuredParser {
     pub fn new(config: Config) -> Self {
         Self {
-            text: ClpDrainPipeline::new(config),
+            shared_text: ClpDrainPipeline::new(config.clone()),
+            config,
+            text_fields: HashMap::new(),
             child_names: HashMap::new(),
         }
     }
@@ -33,7 +38,7 @@ impl StructuredParser {
         line: &str,
         stripped: &str,
         level: Option<LogLevel>,
-    ) -> Option<PipelineParsedLog> {
+    ) -> Option<(PipelineParsedLog, Option<LogLevel>)> {
         let rest = stripped.trim_start();
         let rest = rest.strip_prefix("<TS>").map_or(rest, str::trim_start);
         if !rest.starts_with('{') {
@@ -49,6 +54,16 @@ impl StructuredParser {
         fields.sort_by(|a, b| {
             let plain = |field: &Field| matches!(field, Field::Value(_));
             (plain(&a.1), &a.0).cmp(&(plain(&b.1), &b.0))
+        });
+
+        let level = level.or_else(|| {
+            fields
+                .iter()
+                .filter_map(|(_, field)| match field {
+                    Field::Value(raw) => parse_log_level(raw.as_bytes()),
+                    Field::Text(_) => None,
+                })
+                .max_by(|a, b| a.weight().total_cmp(&b.weight()))
         });
 
         let mut tokens = Vec::new();
@@ -70,7 +85,17 @@ impl StructuredParser {
                     });
                 }
                 Field::Text(text) => {
-                    let parsed = self.text.process_line_with_level(&text, level);
+                    let pipeline = if self.text_fields.len() < TEXT_FIELD_LIMIT
+                        || self.text_fields.contains_key(&key)
+                    {
+                        let config = &self.config;
+                        self.text_fields
+                            .entry(key.clone())
+                            .or_insert_with(|| ClpDrainPipeline::new(config.clone()))
+                    } else {
+                        &mut self.shared_text
+                    };
+                    let parsed = pipeline.process_line_with_level(&text, level);
                     parsed.pattern_id.hash(&mut hasher);
                     tokens.push(format!("{key}=["));
                     let offset = tokens.len();
@@ -96,14 +121,15 @@ impl StructuredParser {
         let top_bit = PatternID::BITS.min(53) - 1;
         let pattern_id = (hasher.finish() as PatternID & ((1 << top_bit) - 1)) | (1 << top_bit);
 
-        Some(PipelineParsedLog {
+        let parsed = PipelineParsedLog {
             pattern_id,
             display_template: tokens.join(" "),
             variables,
             token_slot_counts,
             embedded_tokens,
             count: 0,
-        })
+        };
+        Some((parsed, level))
     }
 
     fn flatten(
@@ -135,14 +161,18 @@ impl StructuredParser {
     }
 
     fn is_map(&mut self, key: &str, object: &Map<String, Value>) -> bool {
-        let names = self.child_names.entry(key.to_string()).or_default();
+        let changing = |names: &HashSet<String>, widest: usize| {
+            names.len() > MAP_KEY_LIMIT && names.len() > 2 * widest
+        };
+        let (names, widest) = self.child_names.entry(key.to_string()).or_default();
+        *widest = (*widest).max(object.len());
         for name in object.keys() {
-            if names.len() > MAP_KEY_LIMIT {
+            if changing(names, *widest) {
                 break;
             }
             names.insert(name.clone());
         }
-        names.len() > MAP_KEY_LIMIT
+        changing(names, *widest)
     }
 }
 
@@ -151,7 +181,7 @@ mod tests {
     use super::*;
 
     fn parse(parser: &mut StructuredParser, line: &str) -> Option<PipelineParsedLog> {
-        parser.parse(line, line, None)
+        parser.parse(line, line, None).map(|(parsed, _)| parsed)
     }
 
     #[test]
@@ -186,7 +216,7 @@ mod tests {
             &line("shivam_12"),
             Some(LogLevel::Error),
         );
-        assert_ne!(error.unwrap().pattern_id, first.pattern_id);
+        assert_ne!(error.unwrap().0.pattern_id, first.pattern_id);
         assert_eq!(
             second.display_template,
             "msg=[ User <*> logged in ] svc=<*>"
@@ -205,5 +235,50 @@ mod tests {
         let learned = parse(&mut parser, &line(99)).unwrap();
         assert_eq!(learned.display_template, "cookies=<*> req.uri=<*>");
         assert_eq!(learned.variables[0].raw, r#"{"c99":"v"}"#);
+    }
+
+    #[test]
+    fn test_level_values_split_patterns() {
+        let mut parser = StructuredParser::new(Config::default());
+        let line =
+            |level: &str| format!(r#"{{"log.level":"{level}","msg":"payment declined now"}}"#);
+        let error = parse(&mut parser, &line("error")).unwrap();
+        let info = parse(&mut parser, &line("info")).unwrap();
+        assert_ne!(error.pattern_id, info.pattern_id);
+        assert_eq!(
+            error.display_template,
+            "msg=[ payment declined now ] log.level=<*>"
+        );
+    }
+
+    #[test]
+    fn test_wide_fixed_objects_stay_flattened() {
+        let mut parser = StructuredParser::new(Config::default());
+        let object: Map<String, Value> = (0..MAP_KEY_LIMIT + 5)
+            .map(|i| (format!("k{i}"), Value::from(i)))
+            .collect();
+        let line = serde_json::json!({ "req": object }).to_string();
+        for _ in 0..3 {
+            let parsed = parse(&mut parser, &line).unwrap();
+            assert!(parsed.display_template.starts_with("req.k0=<*>"));
+        }
+    }
+
+    #[test]
+    fn test_text_fields_cluster_separately() {
+        let mut parser = StructuredParser::new(Config::default());
+        parse(
+            &mut parser,
+            r#"{"event":"payment request accepted by gateway"}"#,
+        );
+        let parsed = parse(
+            &mut parser,
+            r#"{"reason":"payment request rejected by gateway"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.display_template,
+            "reason=[ payment request rejected by gateway ]"
+        );
     }
 }

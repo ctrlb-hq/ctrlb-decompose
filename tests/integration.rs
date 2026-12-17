@@ -547,3 +547,42 @@ fn test_json_text_fields_keep_message_severity() {
     severities.sort();
     assert_eq!(severities, ["info", "warn"]);
 }
+
+#[test]
+fn test_json_after_timestamp_is_structured() {
+    let output = analyze_json(
+        "2025-12-16T06:45:00Z {\"action\":\"ALLOW\",\"uri\":\"/x\"}\n\
+         2025-12-16T06:45:01Z {\"action\":\"BLOCK\",\"uri\":\"/y\"}\n",
+    );
+    let patterns = output["patterns"].as_array().unwrap();
+    assert_eq!(patterns.len(), 1, "{output}");
+    assert_eq!(patterns[0]["template"], "action=<*> uri=<*>");
+}
+
+#[test]
+fn test_json_text_templates_widen_in_place() {
+    let line = |rest: &str| {
+        format!(r#"{{"event":"same fixed note","msg":"retry {rest} now","svc":"cart"}}"#) + "\n"
+    };
+    let output = analyze_json(&(line("user=shivam_12") + &line("later")));
+    let patterns = output["patterns"].as_array().unwrap();
+    assert_eq!(patterns.len(), 1, "{output}");
+    assert_eq!(
+        patterns[0]["template"],
+        "event=[ same fixed note ] msg=[ retry <*> now ] svc=<*>"
+    );
+    let values = |slot: &serde_json::Value| {
+        let mut values: Vec<_> = slot["top_values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["value"].as_str().unwrap().to_string())
+            .collect();
+        values.sort();
+        values
+    };
+    let variables = patterns[0]["variables"].as_array().unwrap();
+    assert_eq!(variables.len(), 2, "{output}");
+    assert_eq!(values(&variables[0]), ["later", "user=shivam_12"]);
+    assert_eq!(values(&variables[1]), ["cart"]);
+}

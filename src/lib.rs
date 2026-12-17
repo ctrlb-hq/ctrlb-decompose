@@ -18,7 +18,7 @@ use crate::anomaly::detect_anomalies;
 use crate::extraction::drain3::Config;
 use crate::extraction::pipeline::{ClpDrainPipeline, PipelineParsedLog};
 use crate::extraction::structured::StructuredParser;
-use crate::scoring::{compute_scores, PatternScore};
+use crate::scoring::{compute_scores, LogLevel, PatternScore};
 use crate::stats::PatternStore;
 use crate::timestamp::{extract_timestamp, strip_timestamp};
 use crate::types::{FormatOptions, PatternID};
@@ -133,7 +133,7 @@ pub fn run(args: Args) -> Result<()> {
         }
         line_number += 1;
 
-        let (parsed, timestamp) = parse_line(&mut pipeline, &mut structured, &line);
+        let (parsed, timestamp, level) = parse_line(&mut pipeline, &mut structured, &line);
 
         store.accumulate(
             parsed.pattern_id,
@@ -145,6 +145,7 @@ pub fn run(args: Args) -> Result<()> {
             &line,
             line_number,
         );
+        store.set_level(parsed.pattern_id, level);
     }
 
     if !args.quiet {
@@ -178,7 +179,7 @@ fn parse_line(
     pipeline: &mut ClpDrainPipeline,
     structured: &mut StructuredParser,
     line: &str,
-) -> (PipelineParsedLog, Option<DateTime<Utc>>) {
+) -> (PipelineParsedLog, Option<DateTime<Utc>>, Option<LogLevel>) {
     let ts_match = extract_timestamp(line);
     let timestamp = ts_match.as_ref().map(|ts| ts.datetime);
     let stripped = match &ts_match {
@@ -186,10 +187,10 @@ fn parse_line(
         None => line.to_string(),
     };
     let level = crate::scoring::detect_log_level(&stripped);
-    if let Some(parsed) = structured.parse(line, &stripped, level) {
-        return (parsed, timestamp);
+    if let Some((parsed, level)) = structured.parse(line, &stripped, level) {
+        return (parsed, timestamp, level);
     }
-    (pipeline.process_line_with_level(&stripped, level), timestamp)
+    (pipeline.process_line_with_level(&stripped, level), timestamp, level)
 }
 
 pub struct AnalysisOutput {
@@ -212,7 +213,7 @@ pub fn process_log_text(input: &str, opts: &FormatOptions) -> AnalysisOutput {
         }
         line_number += 1;
 
-        let (parsed, timestamp) = parse_line(&mut pipeline, &mut structured, line);
+        let (parsed, timestamp, level) = parse_line(&mut pipeline, &mut structured, line);
 
         store.accumulate(
             parsed.pattern_id,
@@ -224,6 +225,7 @@ pub fn process_log_text(input: &str, opts: &FormatOptions) -> AnalysisOutput {
             line,
             line_number,
         );
+        store.set_level(parsed.pattern_id, level);
     }
 
     store.finalize();
