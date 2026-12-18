@@ -12,10 +12,13 @@ pub mod wasm;
 
 use std::collections::HashMap;
 
+use chrono::{DateTime, Utc};
+
 use crate::anomaly::detect_anomalies;
 use crate::extraction::drain3::Config;
-use crate::extraction::pipeline::ClpDrainPipeline;
-use crate::scoring::{compute_scores, PatternScore};
+use crate::extraction::pipeline::{ClpDrainPipeline, PipelineParsedLog};
+use crate::extraction::structured::StructuredParser;
+use crate::scoring::{compute_scores, LogLevel, PatternScore};
 use crate::stats::PatternStore;
 use crate::timestamp::{extract_timestamp, strip_timestamp};
 use crate::types::{FormatOptions, PatternID};
@@ -113,6 +116,7 @@ pub fn run(args: Args) -> Result<()> {
 
     let config = Config::default();
     let mut store = PatternStore::with_capacity(opts.context, config.max_clusters);
+    let mut structured = StructuredParser::new(config.clone());
     let mut pipeline = ClpDrainPipeline::new(config);
     let mut line_number: u64 = 0;
 
@@ -129,14 +133,7 @@ pub fn run(args: Args) -> Result<()> {
         }
         line_number += 1;
 
-        let ts_match = extract_timestamp(&line);
-        let stripped = match &ts_match {
-            Some(ts) => strip_timestamp(&line, ts),
-            None => line.clone(),
-        };
-
-        let parsed = pipeline
-            .process_line_with_level(&stripped, crate::scoring::detect_log_level(&stripped));
+        let (parsed, timestamp, level) = parse_line(&mut pipeline, &mut structured, &line);
 
         store.accumulate(
             parsed.pattern_id,
@@ -144,10 +141,11 @@ pub fn run(args: Args) -> Result<()> {
             &parsed.variables,
             &parsed.token_slot_counts,
             &parsed.embedded_tokens,
-            ts_match.map(|ts| ts.datetime),
+            timestamp,
             &line,
             line_number,
         );
+        store.set_level(parsed.pattern_id, level);
     }
 
     if !args.quiet {
@@ -177,6 +175,24 @@ pub fn run(args: Args) -> Result<()> {
 
 // ── Core processing (no I/O, works in CLI and WASM) ─────────────────────
 
+fn parse_line(
+    pipeline: &mut ClpDrainPipeline,
+    structured: &mut StructuredParser,
+    line: &str,
+) -> (PipelineParsedLog, Option<DateTime<Utc>>, Option<LogLevel>) {
+    let ts_match = extract_timestamp(line);
+    let timestamp = ts_match.as_ref().map(|ts| ts.datetime);
+    let stripped = match &ts_match {
+        Some(ts) => strip_timestamp(line, ts),
+        None => line.to_string(),
+    };
+    let level = crate::scoring::detect_log_level(&stripped);
+    if let Some((parsed, level)) = structured.parse(line, &stripped, level) {
+        return (parsed, timestamp, level);
+    }
+    (pipeline.process_line_with_level(&stripped, level), timestamp, level)
+}
+
 pub struct AnalysisOutput {
     pub store: PatternStore,
     pub scores: HashMap<PatternID, PatternScore>,
@@ -187,6 +203,7 @@ pub struct AnalysisOutput {
 pub fn process_log_text(input: &str, opts: &FormatOptions) -> AnalysisOutput {
     let config = Config::default();
     let mut store = PatternStore::with_capacity(opts.context, config.max_clusters);
+    let mut structured = StructuredParser::new(config.clone());
     let mut pipeline = ClpDrainPipeline::new(config);
     let mut line_number: u64 = 0;
 
@@ -196,14 +213,7 @@ pub fn process_log_text(input: &str, opts: &FormatOptions) -> AnalysisOutput {
         }
         line_number += 1;
 
-        let ts_match = extract_timestamp(line);
-        let stripped = match &ts_match {
-            Some(ts) => strip_timestamp(line, ts),
-            None => line.to_string(),
-        };
-
-        let parsed = pipeline
-            .process_line_with_level(&stripped, crate::scoring::detect_log_level(&stripped));
+        let (parsed, timestamp, level) = parse_line(&mut pipeline, &mut structured, line);
 
         store.accumulate(
             parsed.pattern_id,
@@ -211,10 +221,11 @@ pub fn process_log_text(input: &str, opts: &FormatOptions) -> AnalysisOutput {
             &parsed.variables,
             &parsed.token_slot_counts,
             &parsed.embedded_tokens,
-            ts_match.map(|ts| ts.datetime),
+            timestamp,
             line,
             line_number,
         );
+        store.set_level(parsed.pattern_id, level);
     }
 
     store.finalize();

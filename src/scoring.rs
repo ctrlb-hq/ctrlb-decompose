@@ -174,7 +174,7 @@ fn parse_keyed_level(bytes: &[u8], offset: usize) -> Option<LogLevel> {
 }
 
 #[inline]
-fn parse_log_level(level: &[u8]) -> Option<LogLevel> {
+pub(crate) fn parse_log_level(level: &[u8]) -> Option<LogLevel> {
     // Compare the common four-byte levels directly, avoiding a case-conversion
     // buffer on the INFO/WARN path used by most structured logs.
     if level.len() == 4 {

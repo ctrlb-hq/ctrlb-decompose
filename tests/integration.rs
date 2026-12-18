@@ -507,3 +507,109 @@ fn test_levels_and_unmarked_lines_keep_distinct_identities() {
     let output = analyze_json(&format!("{prefix} ERROR a b c\n{prefix} INFO a b c\n"));
     assert_eq!(output["patterns"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn test_json_records_group_by_field_names() {
+    let (stdout, _, success) = run_cli(&["--json", "tests/fixtures/structured.jsonl"]);
+    assert!(success);
+    let output: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        output["summary"]["time_range"]["start"],
+        "2025-12-16T06:45:00+00:00"
+    );
+    let patterns = output["patterns"].as_array().unwrap();
+    assert_eq!(
+        (patterns.len(), &patterns[0]["count"]),
+        (1, &6.into()),
+        "{stdout}"
+    );
+    let variables = patterns[0]["variables"].as_array().unwrap();
+    let action = variables.iter().find(|v| v["label"] == "action").unwrap();
+    assert_eq!(action["top_values"][0]["value"], "ALLOW");
+    assert_eq!(action["top_values"][1]["value"], "BLOCK");
+}
+
+#[test]
+fn test_json_text_fields_keep_message_severity() {
+    let line = |msg: &str| {
+        format!(
+            r#"{{"message":"{msg}","app":"cart","cluster":"prod-eu-1","container":"cart-7f9c","deployment":"cart-v2","environment":"production","host":"ip-10-0-0-1","kubernetes_namespace":"shop"}}"#
+        ) + "\n"
+    };
+    let output =
+        analyze_json(&(line("User shivam_12 logged in") + &line("Failed to write order 7")));
+    let mut severities: Vec<_> = output["patterns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["severity"].as_str().unwrap())
+        .collect();
+    severities.sort();
+    assert_eq!(severities, ["info", "warn"]);
+}
+
+#[test]
+fn test_json_after_timestamp_is_structured() {
+    let output = analyze_json(
+        "2025-12-16T06:45:00Z {\"action\":\"ALLOW\",\"uri\":\"/x\"}\n\
+         2025-12-16T06:45:01Z {\"action\":\"BLOCK\",\"uri\":\"/y\"}\n",
+    );
+    let patterns = output["patterns"].as_array().unwrap();
+    assert_eq!(patterns.len(), 1, "{output}");
+    assert_eq!(patterns[0]["template"], "action=<*> uri=<*>");
+}
+
+#[test]
+fn test_json_text_templates_widen_in_place() {
+    let line = |rest: &str| {
+        format!(r#"{{"event":"same fixed note","msg":"retry {rest} now","svc":"cart"}}"#) + "\n"
+    };
+    let output = analyze_json(&(line("user=shivam_12") + &line("later")));
+    let patterns = output["patterns"].as_array().unwrap();
+    assert_eq!(patterns.len(), 1, "{output}");
+    assert_eq!(
+        patterns[0]["template"],
+        "event=[ same fixed note ] msg=[ retry <*> now ] svc=<*>"
+    );
+    let values = |slot: &serde_json::Value| {
+        let mut values: Vec<_> = slot["top_values"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["value"].as_str().unwrap().to_string())
+            .collect();
+        values.sort();
+        values
+    };
+    let variables = patterns[0]["variables"].as_array().unwrap();
+    assert_eq!(variables.len(), 2, "{output}");
+    assert_eq!(values(&variables[0]), ["later", "user=shivam_12"]);
+    assert_eq!(values(&variables[1]), ["cart"]);
+}
+
+#[test]
+fn test_json_level_values_set_severity() {
+    let output = analyze_json(concat!(
+        r#"{"log.level":"error","msg":"payment declined now"}"#,
+        "\n",
+        r#"{"log.level":"error","msg":"payment declined now"}"#,
+        "\n",
+        r#"{"log.level":"info","msg":"payment declined now"}"#,
+        "\n",
+        r#"{"severityText":"ERROR","body":"cache warmed up"}"#,
+        "\n",
+    ));
+    let mut severities: Vec<_> = output["patterns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["count"].as_u64().unwrap(),
+                p["severity"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    severities.sort();
+    assert_eq!(severities, [(1, "error"), (1, "info"), (2, "error")]);
+}
